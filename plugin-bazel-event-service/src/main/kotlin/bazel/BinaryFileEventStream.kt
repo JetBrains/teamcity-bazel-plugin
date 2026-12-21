@@ -117,7 +117,7 @@ class BinaryFileEventStream(
         }
 
         fun start(onEvent: (Result) -> Unit): AutoCloseable {
-            val thread = thread(name = "BazelEventStream") { readBazelStreamLoop(onEvent) }
+            val thread = thread(name = "BazelEventStream") { readBazelStreamLoop(onEvent, disposed::get) }
             return AutoCloseable {
                 if (disposed.compareAndSet(false, true)) {
                     thread.join()
@@ -125,32 +125,40 @@ class BinaryFileEventStream(
             }
         }
 
-        private fun readBazelStreamLoop(onEvent: (Result) -> Unit) {
+        internal fun readBazelStreamLoop(
+            onEvent: (Result) -> Unit,
+            shouldStop: () -> Boolean,
+        ) {
             val watch = FileSystems.getDefault().newWatchService()
             var channel: FileChannel? = null
 
-            fun pump(current: FileChannel): FileChannel = reopenIfRestarted(current, onEvent).also { readBazelEvents(onEvent, it) }
+            fun pump() {
+                if (channel == null) {
+                    if (!binaryFile.exists()) return
+                    messageWriter.trace("Opening \"$binaryFile\" for reading...")
+                    channel = FileChannel.open(binaryFile, StandardOpenOption.READ)
+                }
+                channel?.let { current ->
+                    val active = reopenIfRestarted(current, onEvent)
+                    channel = active
+                    readBazelEvents(onEvent, active)
+                }
+            }
 
             try {
                 binaryFile.parent.register(watch, ENTRY_CREATE, ENTRY_MODIFY)
 
                 do {
-                    if (channel == null && binaryFile.exists()) {
-                        messageWriter.trace("Opening \"$binaryFile\" for reading...")
-                        channel = FileChannel.open(binaryFile, StandardOpenOption.READ)
-                    } else if (channel != null) {
-                        channel = pump(channel)
-                    }
+                    pump()
 
                     watch.poll(200, TimeUnit.MILLISECONDS)?.let {
                         it.pollEvents()
                         it.reset()
                     }
-                } while (!disposed.get())
+                } while (!shouldStop())
 
-                // Bazel may have replaced the file and exited within a single poll interval, so
-                // the last read has to check for that too or it would drain the superseded stream.
-                channel = channel?.let(::pump)
+                // Bazel may have created or replaced the file and exited during the last poll.
+                pump()
 
                 if (channel == null) {
                     messageWriter.error("Bazel event file was not found or is not readable.")

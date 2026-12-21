@@ -37,6 +37,48 @@ class BinaryFileEventStreamTest {
     }
 
     @Test
+    fun readsFileCreatedDuringFirstPollOnShutdown() {
+        val file = tempDir.resolve("events.bin")
+        val results = mutableListOf<BinaryFileEventStream.Result>()
+        val listener = BinaryFileEventStream(messageWriter).create(file)
+
+        listener.readBazelStreamLoop({ results.add(it) }) {
+            Files.write(file, framed(makeEvent(1), makeEvent(2)))
+            true
+        }
+
+        assertEquals(
+            results,
+            listOf(
+                BinaryFileEventStream.Result.Event(0, makeEvent(1)),
+                BinaryFileEventStream.Result.Event(1, makeEvent(2)),
+            ),
+        )
+        assertFalse(messages.any { it.contains("Bazel event file was not found") })
+    }
+
+    @Test
+    fun finalReadOnlyEmitsNewEvents() {
+        val file = tempDir.resolve("events.bin")
+        Files.write(file, framed(makeEvent(1)))
+        val results = mutableListOf<BinaryFileEventStream.Result>()
+        val listener = BinaryFileEventStream(messageWriter).create(file)
+
+        listener.readBazelStreamLoop({ results.add(it) }) {
+            Files.write(file, framed(makeEvent(2)), StandardOpenOption.APPEND)
+            true
+        }
+
+        assertEquals(
+            results,
+            listOf(
+                BinaryFileEventStream.Result.Event(0, makeEvent(1)),
+                BinaryFileEventStream.Result.Event(1, makeEvent(2)),
+            ),
+        )
+    }
+
+    @Test
     fun readsValidEvents() {
         val file = tempDir.resolve("events.bin")
         Files.newOutputStream(file).use { out ->
